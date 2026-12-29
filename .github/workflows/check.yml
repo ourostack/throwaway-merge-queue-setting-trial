@@ -1,0 +1,28 @@
+name: check
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  check:
+    # On a pull request the job is skipped, which counts as passed and takes no runner.
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ contains(github.event.merge_group.head_commit.message, 'mode=unserved') && 'nobody-serves-this-label' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    steps:
+      - env:
+          MESSAGE: ${{ github.event.merge_group.head_commit.message }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          printf '%s\n' "$MESSAGE" "base_ref $BASE_REF" "base_sha $BASE_SHA" "head_sha $HEAD_SHA"
+          case "$MESSAGE" in
+            *mode=pass*) exit 0 ;;
+            *mode=slow*) sleep 90 ;;
+            *mode=fail*) echo "::error::fails on purpose"; exit 1 ;;
+            *mode=hold*)
+              until git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/go-${BASE_REF#refs/heads/}" >/dev/null; do sleep 5; done ;;
+            *) echo "no mode"; exit 1 ;;
+          esac
