@@ -19,4 +19,4 @@ jobs:
             gh api "repos/$R/check-runs" -f name="$3" -f head_sha="$(gh api "repos/$R/commits/$2" --jq .sha)" -f status=completed -f conclusion=success --jq '"\(.id) \(.app.id)"'
           }
           
-          for i in $(seq 1 12); do make pilot-3 "p3-$i" rust-v2; done
+          for i in $(seq 1 12); do make pilot-4 "p4-$i" rust-v2; done
