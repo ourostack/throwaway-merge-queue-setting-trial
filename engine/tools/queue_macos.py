@@ -7,7 +7,7 @@ in ten hours, 18 passed (#5604). So a build asks for a Mac, and the Mac tests wh
 
   queue_macos.py work --minutes <n> <command>   tests one build after another in this checkout, until none is left
   queue_macos.py settle --commit <c>            says `rust-v2` passed once both halves of it have
-  queue_macos.py idle                           says what a Mac that died left unsaid, and whether a build waits and none is at work
+  queue_macos.py ask                            asks for another Mac when a build needs one, and says what a Mac that died left unsaid
 
 A Mac that has come keeps going, because the next test then needs no wait, and little to compile. It stops a test whose build
 has left the queue. What it goes by is on GitHub, and it asks each time: nothing is reserved. Two Macs that take the same build
@@ -26,12 +26,14 @@ import threading
 import time
 
 # Run from any other branch, it's a trial: it tests and says what it found under another name, and decides nothing.
-TRIAL = not re.match(r"refs/heads/(pilot-4$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
+TRIAL = not re.match(r"refs/heads/(pilot-5$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
 MAC, OTHERS, WHOLE = "rust-v2 on macOS" + (" (trial)" if TRIAL else ""), "rust-v2 on Linux and Windows", "rust-v2"
 # At most this many pull requests land at once: `max_entries_to_merge` in the queue's settings.
 LANDS = 5
 # ourostack/.github's merge keeper takes a pull request out of the queue by these words (tools/rearm-merges/own-tests.mjs).
 BLAME = "The Mac tests fail with this change"
+# How many Macs to have in line at once. Three can be of use to 15 builds, and one more each time a failure is looked into.
+IN_LINE = 3
 LOOK = 10  # seconds between looks at whether the build being tested is still queued
 # Minutes for one build. It took about 38 on 30 December 2026, so one that's still going hangs.
 LONGEST = 75
@@ -60,27 +62,27 @@ def suspect(builds):
 
 
 def blamed(builds):
-    """The suspect, once the build ahead of it has passed since. Without that, a new Mac image or a registry that's down would
-    take one good change after another out of the queue."""
+    """The suspect, once it has failed both before and after a Mac passed the build ahead of it. Without that, a new Mac image or
+    a registry that's down would take one good change after another out of the queue."""
     place = suspect(builds)
-    return place if place and builds[place - 1]["passed_at"] > builds[place]["failed_at"] else None
+    return place if place and builds[place]["failed_at"] < builds[place - 1]["mac_passed_at"] < builds[place]["failed_last"] else None
 
 
 def choose(builds):
     """The place of the build to test, or None. builds, main first and then the queue from its front: `same` (as the one ahead,
-    for the Mac), `passed_at` (when, or ""), `failed` (how often), `failed_at` (first), `failed_lately`, `going` (a Mac
-    has it) and `out` (another system failed it).
+    for the Mac), `passed_at` (when, or ""), `mac_passed_at` (when a Mac last passed it), `failed` (how often), `failed_at` and
+    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (another system failed it).
 
     After a failure it looks for the change that did it, halfway between what can land and the failure. It tries a failure
-    twice, and then the build ahead of it, before it blames anybody."""
+    twice, then the build ahead of it, and then the failure once more, before it blames anybody."""
     good = landed(builds)
     after = [i for i in range(good + 1, len(builds)) if not builds[i]["same"]]
-    bad = next((i for i in after if builds[i]["failed"] and not builds[i]["passed_at"]), None)
+    bad = next((i for i in after if builds[i]["failed"] and not (builds[i]["passed_at"] or builds[i]["out"])), None)
     if bad is not None and bad <= good + LANDS:
         between = [i for i in after if i < bad and not builds[i]["passed_at"]]
         if between:
             tries = [between[(len(between) - 1) // 2], *between]
-        elif builds[bad]["failed"] < 2:
+        elif builds[bad]["failed"] < 2 or builds[bad - 1]["mac_passed_at"] > builds[bad]["failed_last"]:
             tries = [bad]
         else:
             # When the one ahead fails as well, it's the Macs or something they need. That's tried again after a while.
@@ -117,22 +119,20 @@ def api(path, *more):
 REPO = lambda: f"repos/{os.environ['GITHUB_REPOSITORY']}"
 # Every check of these names on a commit, also the ones a later one replaced. Asked for one by one they'd take most of what a
 # workflow's token may ask in an hour.
-CHECKS = "checkSuites(first:30,filterBy:{appId:15368}){nodes{" + " ".join(
-    f"{alias}:checkRuns(first:30,filterBy:{{checkName:%s,checkType:ALL}}){{nodes{{databaseId status conclusion completedAt title externalId}}}}" for alias in ("mac", "others", "whole")) + "}}"
-QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef:ref(qualifiedName:\"refs/heads/pilot-4\"){target{oid ... on Commit{%s}}} mergeQueue(branch:\"pilot-4\"){entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
+CHECKS = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:%s}}){{nodes{{checkRuns(first:20,filterBy:{{checkName:%s,checkType:ALL}}){{nodes{{databaseId status conclusion completedAt title externalId}}}}}}}}" for half in ("mac", "others", "whole"))
+QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef:ref(qualifiedName:\"refs/heads/pilot-5\"){target{oid ... on Commit{%s}}} mergeQueue(branch:\"pilot-5\"){entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
 
 
 def commits(just_places=False):
     """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    asked = "" if just_places else CHECKS % tuple(json.dumps(n) for n in (MAC, OTHERS, WHOLE))
+    asked = "" if just_places else CHECKS % tuple(json.dumps(n) for n in (MAC, MAC, OTHERS, OTHERS, WHOLE, WHOLE))
     found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
     out = []
     for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
-        suites = (commit.get("checkSuites") or {"nodes": []})["nodes"]
-        of = lambda alias: sorted((c for suite in suites for c in suite[alias]["nodes"]), key=lambda c: c["databaseId"])
-        out.append({"number": number, "commit": commit["oid"], **{alias: of(alias) for alias in ("mac", "others", "whole")}})
+        of = lambda half: sorted((c for suite in (commit.get(half) or {"nodes": []})["nodes"] for c in suite["checkRuns"]["nodes"]), key=lambda c: c["databaseId"])
+        out.append({"number": number, "commit": commit["oid"], **{half: of(half) for half in ("mac", "others", "whole")}})
     return out
 
 
@@ -164,9 +164,10 @@ def read():
     for b in builds:
         b["tested"] = tested(b["commit"])
         b["same"], ahead = b["tested"] == ahead, b["tested"]
-        good = [c["completedAt"] for c in (*b["mac"], *b["whole"]) if c["conclusion"] == "SUCCESS"]
+        good = [max((c["completedAt"] for c in b[half] if c["conclusion"] == "SUCCESS"), default="") for half in ("mac", "whole")]
         failures = [c["completedAt"] for c in b["mac"] if c["conclusion"] == "NEUTRAL"]
-        b.update(passed_at=max(good, default=""), failed=len(failures), failed_at=min(failures, default=""), failed_lately=max(failures, default="") > lately,
+        last = max(failures, default="")
+        b.update(passed_at=max(good), mac_passed_at=good[0], failed=len(failures), failed_at=min(failures, default=""), failed_last=last, failed_lately=last > lately,
                  going=any(c["status"] != "COMPLETED" and alive(c) for c in b["mac"]),
                  out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]))
     return builds
@@ -282,10 +283,11 @@ def work(minutes, command):
         if place is None:
             print("No build needs a Mac now.")
             return
-        free = shutil.disk_usage(".").free / 2**30
-        if time.monotonic() > end or free < 10:
-            print(f"Leaving the rest to another Mac: {free:.0f} GB free, {(end - time.monotonic()) / 60:.0f} minutes left.")
+        if time.monotonic() > end:
+            print("This Mac's time is up. Another takes the rest.")
             return
+        if shutil.disk_usage(".").free < 10 * 2**30:
+            shutil.rmtree("engine/target", ignore_errors=True)
         b = builds[place]
         name = f"#{b['number']}" if b["number"] else "main"
         job = this_job()
@@ -297,8 +299,6 @@ def work(minutes, command):
             post(b["commit"], MAC, "completed", "cancelled", "The build left the queue", check=check)
         elif passed:
             post(b["commit"], MAC, "completed", "success", "Passed", check=check, job=job)
-            if os.environ["GITHUB_RUN_NUMBER"][-1] in "05":
-                raise SystemExit("this Mac dies here, on purpose")
         else:
             # Neutral, because it can be another build's fault, or chance. `reconcile` names the one that's to blame.
             what = "\n".join(f"- `{t}`" for t in failed_tests(open(log, errors="replace").read()))
@@ -307,7 +307,7 @@ def work(minutes, command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["work", "settle", "idle"])
+    parser.add_argument("what", choices=["work", "settle", "ask"])
     parser.add_argument("--commit")
     parser.add_argument("--minutes", type=int, default=240)
     parser.add_argument("command", nargs="*")
@@ -322,7 +322,11 @@ def main():
                 settle(b, builds)
     else:
         reconcile(builds)
-        print(f"idle={'yes' if choose(builds) is not None and not any(b['going'] for b in builds) else 'no'}")
+        in_line = sum(api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&per_page=1")["total_count"] for status in ("queued", "pending"))
+        needed = choose(builds) is not None and in_line < IN_LINE
+        print(f"{in_line} in line for a Mac, {'one more asked for' if needed else 'no more needed'}.")
+        if needed:
+            run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])
 
 
 if __name__ == "__main__":

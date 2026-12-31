@@ -5,7 +5,7 @@ name: rust-v2-macos
 # Its answer is the check `rust-v2 on macOS` on the commit it tested. A run stops within a minute when no build needs a Mac.
 
 on:
-  merge_group:
+  # rust-v2.yml asks from the merge queue. The run is main's and not the asking build's, so it outlives that build.
   workflow_dispatch:
 
 permissions:
@@ -28,11 +28,11 @@ jobs:
       actions: read
       checks: write
     steps:
-      - run: sleep $((RANDOM % 200)) # the wait for a Mac
+      - run: sleep $((60 + RANDOM % 120)) # the wait for a Mac
 
       - uses: actions/checkout@v6
         with:
-          ref: pilot-4
+          ref: ${{ github.ref }}
           filter: blob:none
           persist-credentials: false
 
@@ -46,25 +46,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$RUNNER_TEMP/tools/queue_macos.py" work --minutes 240 bash engine/tools/queue_macos_tests.sh
 
-  # A Mac that dies can leave a result unsaid, and with nothing new queued no other would come.
-  look:
-    name: ask for a Mac if a build waits and none is at work
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      checks: write
-      actions: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          filter: blob:none
-          sparse-checkout: engine/tools
-      - run: |
-          python3 engine/tools/queue_macos.py idle | tee "$RUNNER_TEMP/idle.txt"
-          grep -qx idle=yes "$RUNNER_TEMP/idle.txt" || exit 0
-          waiting="$(gh run list --workflow rust-v2-macos.yml --status queued --json databaseId --jq length)"
-          [ "$waiting" -gt 0 ] || gh workflow run rust-v2-macos.yml

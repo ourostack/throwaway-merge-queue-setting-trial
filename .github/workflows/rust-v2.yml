@@ -10,6 +10,26 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: sleep 20; ! grep -rq linux-fails engine/
+  ask:
+    name: rust-v2, ask for a Mac
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: pilot-5
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ASK_FROM: pilot-5
+        run: python3 engine/tools/queue_macos.py ask
+
   whole:
     name: rust-v2, both halves
     needs: gate
