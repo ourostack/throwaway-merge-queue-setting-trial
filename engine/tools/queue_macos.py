@@ -7,7 +7,7 @@ in ten hours, 18 passed (#5604). So a build asks for a Mac, and the Mac tests wh
 
   queue_macos.py work --minutes <n> <command>   tests one build after another in this checkout, until none is left
   queue_macos.py settle --commit <c>            says `rust-v2` passed once both halves of it have
-  queue_macos.py idle                           whether a build waits for a Mac and none is on its way
+  queue_macos.py idle                           says what a Mac that died left unsaid, and whether a build waits and none is at work
 
 A Mac that has come keeps going, because the next test then needs no wait, and little to compile. It stops a test whose build
 has left the queue. What it goes by is on GitHub, and it asks each time: nothing is reserved. Two Macs that take the same build
@@ -18,55 +18,85 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 
-MAC, OTHERS, WHOLE = "rust-v2 on macOS", "rust-v2 on Linux and Windows", "rust-v2"
+# Run from any other branch, it's a trial: it tests and says what it found under another name, and decides nothing.
+TRIAL = not re.match(r"refs/heads/(pilot-4$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
+MAC, OTHERS, WHOLE = "rust-v2 on macOS" + (" (trial)" if TRIAL else ""), "rust-v2 on Linux and Windows", "rust-v2"
 # At most this many pull requests land at once: `max_entries_to_merge` in the queue's settings.
 LANDS = 5
+# ourostack/.github's merge keeper takes a pull request out of the queue by these words (tools/rearm-merges/own-tests.mjs).
+BLAME = "The Mac tests fail with this change"
 LOOK = 10  # seconds between looks at whether the build being tested is still queued
+# Minutes for one build. It took about 38 on 30 December 2026, so one that's still going hangs.
+LONGEST = 75
 # What the Mac tests are made of. Two builds with the same of these have passed together.
 TESTED = ("engine", ".github/workflows/rust-v2.yml", ".github/workflows/rust-v2-macos.yml")
 
 
-def choose(builds):
-    """The place of the build to test, or None. builds, front first: `same` (as the one ahead, for the Mac), `passed`, `failed`
-    (how often), `going` (a Mac has it) and `out` (it can't land, whatever a Mac says).
+def landed(builds):
+    """The place up to which everything can land on the passes there are. The first is main. A pass takes along at most the four
+    ahead of it, so one further back lands nothing until the queue gets there."""
+    good = 0
+    while True:
+        near = [i for i in range(good + 1, min(good + LANDS, len(builds) - 1) + 1) if builds[i]["passed_at"] and not builds[i]["out"]]
+        if near:
+            good = near[-1]
+        elif good + 1 < len(builds) and builds[good + 1]["same"]:
+            good += 1
+        else:
+            return good
 
-    A pass counts for everything ahead of it, because they land together. After a failure it looks for the change that did it,
-    halfway between the last pass and the failure, and tries a failure twice before it blames anybody."""
-    good = max((i for i, b in enumerate(builds) if b["passed"]), default=-1)
+
+def suspect(builds):
+    """The place of a build whose own change seems to fail: it failed twice, and nothing untested is ahead of it."""
+    good = landed(builds)
+    return good + 1 if good + 1 < len(builds) and builds[good + 1]["failed"] >= 2 else None
+
+
+def blamed(builds):
+    """The suspect, once the build ahead of it has passed since. Without that, a new Mac image or a registry that's down would
+    take one good change after another out of the queue."""
+    place = suspect(builds)
+    return place if place and builds[place - 1]["passed_at"] > builds[place]["failed_at"] else None
+
+
+def choose(builds):
+    """The place of the build to test, or None. builds, main first and then the queue from its front: `same` (as the one ahead,
+    for the Mac), `passed_at` (when, or ""), `failed` (how often), `failed_at` (first), `failed_lately`, `going` (a Mac
+    has it) and `out` (another system failed it).
+
+    After a failure it looks for the change that did it, halfway between what can land and the failure. It tries a failure
+    twice, and then the build ahead of it, before it blames anybody."""
+    good = landed(builds)
     after = [i for i in range(good + 1, len(builds)) if not builds[i]["same"]]
-    if not after:
-        return None
-    bad = next((i for i in after if builds[i]["failed"]), None)
-    if bad is not None:
-        between = [i for i in after if i < bad]
-        for i in ([between[(len(between) - 1) // 2], *between] if between else [bad] if builds[bad]["failed"] < 2 else []):
-            if not builds[i]["going"]:
-                return i
-        return None
+    bad = next((i for i in after if builds[i]["failed"] and not builds[i]["passed_at"]), None)
+    if bad is not None and bad <= good + LANDS:
+        between = [i for i in after if i < bad and not builds[i]["passed_at"]]
+        if between:
+            tries = [between[(len(between) - 1) // 2], *between]
+        elif builds[bad]["failed"] < 2:
+            tries = [bad]
+        else:
+            # When the one ahead fails as well, it's the Macs or something they need. That's tried again after a while.
+            tries = [] if blamed(builds) or builds[bad - 1]["failed_lately"] else [bad - 1]
+        return next((i for i in tries if not builds[i]["going"]), None)
     # The last build in reach that brings a change of its own. Where a Mac has one already, the next five after it.
     from_here = good
     while from_here < len(builds) - 1:
         reach = [i for i in after if from_here < i <= from_here + LANDS]
         if going := [i for i in reach if builds[i]["going"]]:
             from_here = going[-1]
-        elif can := [i for i in reach if not builds[i]["out"]]:
+        elif can := [i for i in reach if not (builds[i]["out"] or builds[i]["passed_at"] or builds[i]["failed"])]:
             return can[-1]
         else:
             from_here += LANDS
     return None
-
-
-def blamed(builds):
-    """The place of a build whose own change fails: it failed twice, and everything ahead of it passed."""
-    good = max((i for i, b in enumerate(builds) if b["passed"]), default=-1)
-    after = [i for i in range(good + 1, len(builds)) if not builds[i]["same"]]
-    return after[0] if after and builds[after[0]]["failed"] >= 2 else None
 
 
 def run(*command, **more):
@@ -85,53 +115,68 @@ def api(path, *more):
 
 
 REPO = lambda: f"repos/{os.environ['GITHUB_REPOSITORY']}"
-QUEUE = """query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef:ref(qualifiedName:"refs/heads/pilot-3"){target{oid}}
- mergeQueue(branch:"pilot-3"){entries(first:20){nodes{position headCommit{oid} pullRequest{number}}}}}}"""
+# Every check of these names on a commit, also the ones a later one replaced. Asked for one by one they'd take most of what a
+# workflow's token may ask in an hour.
+CHECKS = "checkSuites(first:30,filterBy:{appId:15368}){nodes{" + " ".join(
+    f"{alias}:checkRuns(first:30,filterBy:{{checkName:%s,checkType:ALL}}){{nodes{{databaseId status conclusion completedAt title externalId}}}}" for alias in ("mac", "others", "whole")) + "}}"
+QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef:ref(qualifiedName:\"refs/heads/pilot-4\"){target{oid ... on Commit{%s}}} mergeQueue(branch:\"pilot-4\"){entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
 
 
-def queue():
-    """(main's commit, [(pull request, the commit of its build)], front first)."""
+def commits(just_places=False):
+    """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    found = api("graphql", "-f", f"query={QUEUE}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
+    asked = "" if just_places else CHECKS % tuple(json.dumps(n) for n in (MAC, OTHERS, WHOLE))
+    found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
-    return found["defaultBranchRef"]["target"]["oid"], [(e["pullRequest"]["number"], e["headCommit"]["oid"]) for e in entries if e["headCommit"]]
-
-
-def checks(commit, name):
-    """Every check of that name on this commit, oldest first."""
-    return sorted(api(f"{REPO()}/commits/{commit}/check-runs?check_name={name.replace(' ', '%20')}&filter=all&per_page=100")["check_runs"], key=lambda c: c["id"])
+    out = []
+    for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
+        suites = (commit.get("checkSuites") or {"nodes": []})["nodes"]
+        of = lambda alias: sorted((c for suite in suites for c in suite[alias]["nodes"]), key=lambda c: c["databaseId"])
+        out.append({"number": number, "commit": commit["oid"], **{alias: of(alias) for alias in ("mac", "others", "whole")}})
+    return out
 
 
 def tested(commit):
     """What a Mac would test in this commit."""
-    return tuple(run("git", "rev-parse", "--verify", "--quiet", f"{commit}:{path}") if subprocess.run(["git", "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode == 0 else "" for path in TESTED)
+    return tuple(run("git", "rev-parse", f"{commit}:{path}") if subprocess.run(["git", "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode == 0 else "" for path in TESTED)
 
 
 def alive(check):
     """Whether the job that wrote this check is still on its Mac."""
-    job = api(f"{REPO()}/actions/jobs/{check['external_id']}")
-    return job["status"] != "completed"
+    return api(f"{REPO()}/actions/jobs/{check['externalId']}")["status"] != "completed"
+
+
+def fetch(*oids):
+    for pause in (5, 20, None):
+        try:
+            return run("git", "fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", *oids)
+        except subprocess.CalledProcessError as error:
+            if pause is None:
+                raise
+            print(f"git fetch: {error.stderr}; again in {pause} s", file=sys.stderr)
+            time.sleep(pause)
 
 
 def read():
-    main, entries = queue()
-    run("git", "fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", main, *(commit for _, commit in entries))
-    ahead, builds = tested(main), []
-    for number, commit in entries:
-        mine, macs = tested(commit), checks(commit, MAC)
-        builds.append({
-            "number": number, "commit": commit, "same": mine == ahead,
-            "passed": any(c["conclusion"] == "success" for c in macs),
-            "failed": sum(c["conclusion"] == "neutral" for c in macs),
-            "going": any(c["status"] != "completed" and alive(c) for c in macs),
-            "out": any(c["conclusion"] not in (None, "success") for c in checks(commit, OTHERS)[-1:]),
-        })
-        ahead = mine
-    return main, builds
+    builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 60))
+    fetch(*(b["commit"] for b in builds))
+    ahead = None
+    for b in builds:
+        b["tested"] = tested(b["commit"])
+        b["same"], ahead = b["tested"] == ahead, b["tested"]
+        good = [c["completedAt"] for c in (*b["mac"], *b["whole"]) if c["conclusion"] == "SUCCESS"]
+        failures = [c["completedAt"] for c in b["mac"] if c["conclusion"] == "NEUTRAL"]
+        b.update(passed_at=max(good, default=""), failed=len(failures), failed_at=min(failures, default=""), failed_lately=max(failures, default="") > lately,
+                 going=any(c["status"] != "COMPLETED" and alive(c) for c in b["mac"]),
+                 out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]))
+    return builds
 
 
 def post(commit, name, status, conclusion=None, title="", summary="", job=None, check=None):
     """Writes a check on this commit, or changes the one given. Answers its id."""
+    if name == WHOLE and TRIAL:
+        print(f"On main this would say {name} {conclusion} for {commit[:9]}: {title}", file=sys.stderr)
+        return None
     fields = [*(["-X", "PATCH"] if check else ["-f", f"head_sha={commit}"]), "-f", f"name={name}", "-f", f"status={status}", "-f", f"output[title]={title}", "-f", f"output[summary]={summary or title}"]
     if conclusion:
         fields += ["-f", f"conclusion={conclusion}"]
@@ -145,25 +190,27 @@ def this_job():
     return next(j["id"] for j in jobs if j["runner_name"] == os.environ["RUNNER_NAME"] and j["status"] != "completed")
 
 
-def settle(commit):
-    """`rust-v2` passes when both halves have. Each half says its own first and then comes here, so whichever is last finds both."""
-    others = next((c["conclusion"] for c in checks(commit, OTHERS)[-1:]), None)
-    if others not in (None, "success"):
-        post(commit, WHOLE, "completed", "failure", "Linux or Windows didn't pass")
-        return False
-    if not others or any(c["conclusion"] == "success" for c in checks(commit, WHOLE)):
-        return False
-    main, builds = read()
-    mine = tested(commit)
-    if mine == tested(main):
-        why = "main has the same engine"
-    elif found := next((b for b in builds if b["passed"] and tested(b["commit"]) == mine), None):
-        why = f"a Mac passed the same engine in #{found['number']}'s build"
-    else:
-        return False
-    post(commit, WHOLE, "completed", "success", f"Linux and Windows passed, and {why}")
-    print(f"{commit[:9]}: {why}", file=sys.stderr)
-    return True
+def settle(b, builds):
+    """`rust-v2` on one build. It passes when both halves have: Linux and Windows here, and a Mac here or on the same engine."""
+    if any(c["conclusion"] == "SUCCESS" for c in b["whole"]):
+        return
+    others = b["others"][-1]["conclusion"] if b["others"] else None
+    if others not in (None, "SUCCESS"):
+        if not b["whole"]:
+            post(b["commit"], WHOLE, "completed", "failure", "Linux or Windows didn't pass")
+    elif others:
+        if found := next((o for o in builds if o["tested"] == b["tested"] and (o["passed_at"] or not o["number"])), None):
+            post(b["commit"], WHOLE, "completed", "success", f"Linux and Windows passed, and {'a Mac passed the same engine in the build of #%d' % found['number'] if found['number'] else 'main has the same engine'}")
+
+
+def reconcile(builds):
+    """Says everything that follows from the checks there are. It starts from the checks each time, so one that stopped halfway is
+    made good by the next."""
+    for b in builds[1:]:
+        settle(b, builds)
+    place = blamed(builds)
+    if place and not any(c["title"] == BLAME for c in builds[place]["whole"]):
+        post(builds[place]["commit"], WHOLE, "completed", "failure", BLAME, "They failed twice with it, and passed without it since.")
 
 
 def failed_tests(log):
@@ -173,14 +220,24 @@ def failed_tests(log):
 
 def show(builds):
     for b in builds:
-        print("#{number} {commit:.9} same={same} passed={passed} failed={failed} going={going} out={out}".format(**b), file=sys.stderr)
+        print("{} {commit:.9} same={same} passed={passed_at} failed={failed} going={going} out={out}".format(f"#{b['number']}" if b["number"] else "main", **b), file=sys.stderr)
+
+
+def clean(commit):
+    """The checkout as a new Mac would have it, apart from what's compiled."""
+    subprocess.run(["pkill", "-9", "-f", os.path.join(os.getcwd(), "engine/target/")], capture_output=True)
+    run("git", "checkout", "--quiet", "--force", "--detach", commit)
+    run("git", "clean", "-ffdxq", "-e", "/engine/target")
 
 
 def test(commit, command, log):
     """Whether the tests passed, or None when the build left the queue meanwhile."""
-    run("git", "checkout", "--quiet", "--force", "--detach", commit)
+    clean(commit)
+    # What's tested isn't merged yet, so it doesn't get the token that can say what passed.
+    alone = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    end = time.monotonic() + LONGEST * 60
     with open(log, "w") as out:
-        going = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        going = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True, env=alone)
 
         def copy():
             for line in going.stdout:
@@ -189,73 +246,82 @@ def test(commit, command, log):
                 sys.stdout.flush()
         reader = threading.Thread(target=copy, daemon=True)
         reader.start()
+
+        def stop():
+            os.killpg(going.pid, signal.SIGKILL)
+            going.wait()
         while True:
             try:
                 going.wait(LOOK)
                 break
             except subprocess.TimeoutExpired:
+                if time.monotonic() > end:
+                    print(f"Still going after {LONGEST} minutes, so it counts as failed.")
+                    stop()
+                    return False
                 try:
-                    left = commit not in [c for _, c in queue()[1]]
+                    left = commit not in [b["commit"] for b in commits(just_places=True)]
                 except Exception as error:  # GitHub not answering says nothing about the build
                     print(f"couldn't look at the queue: {error}", file=sys.stderr)
                     continue
                 if left:
-                    os.killpg(going.pid, signal.SIGKILL)
-                    going.wait()
+                    stop()
                     return None
         reader.join(30)
     return going.returncode == 0
 
 
-def say(commit, check, passed, what):
-    """Writes what came of a test, and what follows from it for the builds in the queue."""
-    if passed is None:
-        post(commit, MAC, "completed", "cancelled", "The build left the queue", check=check)
-        return
-    # Neutral, because a failure can be another build's fault or chance. The one that's to blame is named below.
-    said = "\n".join(f"- `{t}`" for t in what)
-    post(commit, MAC, "completed", *(("success", "Passed") if passed else ("neutral", "Failed, cause not known yet", said)), check=check)
-    _, builds = read()
-    mine = tested(commit)
-    for b in builds:
-        if passed and tested(b["commit"]) == mine:
-            settle(b["commit"])
-    if (place := blamed(builds)) is not None and not any(c["conclusion"] == "failure" for c in checks(builds[place]["commit"], WHOLE)):
-        post(builds[place]["commit"], WHOLE, "completed", "failure", "The Mac tests fail with this change", "They passed without it, and failed twice with it.", job=this_job())
-
-
 def work(minutes, command):
     end = time.monotonic() + minutes * 60
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
-    while time.monotonic() < end:
-        _, builds = read()
+    while True:
+        builds = read()
         show(builds)
+        reconcile(builds)
         place = choose(builds)
         if place is None:
             print("No build needs a Mac now.")
             return
+        free = shutil.disk_usage(".").free / 2**30
+        if time.monotonic() > end or free < 10:
+            print(f"Leaving the rest to another Mac: {free:.0f} GB free, {(end - time.monotonic()) / 60:.0f} minutes left.")
+            return
         b = builds[place]
-        check = post(b["commit"], MAC, "in_progress", title="On a Mac now", job=this_job())
-        print(f"::group::#{b['number']}, {b['commit']}", flush=True)
+        name = f"#{b['number']}" if b["number"] else "main"
+        job = this_job()
+        check = post(b["commit"], MAC, "in_progress", title="On a Mac now", job=job)
+        print(f"::group::{name}, {b['commit']}", flush=True)
         passed = test(b["commit"], command, log)
-        print(f"::endgroup::\n#{b['number']}, {b['commit'][:9]}: {'left the queue' if passed is None else 'passed' if passed else 'failed'}", flush=True)
-        say(b["commit"], check, passed, [] if passed else failed_tests(open(log, errors="replace").read()))
+        print(f"::endgroup::\n{name}, {b['commit'][:9]}: {'left the queue' if passed is None else 'passed' if passed else 'failed'}", flush=True)
+        if passed is None:
+            post(b["commit"], MAC, "completed", "cancelled", "The build left the queue", check=check)
+        elif passed:
+            post(b["commit"], MAC, "completed", "success", "Passed", check=check, job=job)
+            if os.environ["GITHUB_RUN_NUMBER"][-1] in "05":
+                raise SystemExit("this Mac dies here, on purpose")
+        else:
+            # Neutral, because it can be another build's fault, or chance. `reconcile` names the one that's to blame.
+            what = "\n".join(f"- `{t}`" for t in failed_tests(open(log, errors="replace").read()))
+            post(b["commit"], MAC, "completed", "neutral", "Failed, cause not known yet", what, check=check, job=job)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["work", "settle", "idle"])
     parser.add_argument("--commit")
-    parser.add_argument("--minutes", type=int, default=300)
+    parser.add_argument("--minutes", type=int, default=240)
     parser.add_argument("command", nargs="*")
     args = parser.parse_args()
     if args.what == "work":
-        work(args.minutes, args.command)
-    elif args.what == "settle":
-        settle(args.commit)
+        return work(args.minutes, args.command)
+    builds = read()
+    show(builds)
+    if args.what == "settle":
+        for b in builds:
+            if b["commit"] == args.commit:
+                settle(b, builds)
     else:
-        _, builds = read()
-        show(builds)
+        reconcile(builds)
         print(f"idle={'yes' if choose(builds) is not None and not any(b['going'] for b in builds) else 'no'}")
 
 
