@@ -1,10 +1,10 @@
-name: check
+name: rust-v2 on a pull request
 on:
   pull_request:
 permissions:
   contents: read
 jobs:
-  check:
+  rust-v2:
     runs-on: ubuntu-24.04
     steps:
       - run: echo a pull request passes at once
