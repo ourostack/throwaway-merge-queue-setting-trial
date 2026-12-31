@@ -1,0 +1,24 @@
+name: queue
+on:
+  merge_group:
+permissions:
+  contents: read
+  checks: write
+jobs:
+  # Stands in for the Mac: another job, that says how the required check went through GitHub's API.
+  queue-linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.merge_group.head_commit.message }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          say() { gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name=check -f head_sha="$HEAD_SHA" -f status=completed -f conclusion="$1" -f 'output[title]=said through the API' -f 'output[summary]=trial' --jq '"\(.id) \(.app.id) \(.app.slug) \(.check_suite.id)"'; date -u; }
+          case "$MESSAGE" in
+            *mode=late*) sleep 120; say success ;;
+            *mode=silent*) echo "says nothing" ;;
+            *mode=bad*) say failure ;;
+            *) say success ;;
+          esac
