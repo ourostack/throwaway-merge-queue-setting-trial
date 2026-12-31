@@ -26,7 +26,7 @@ import threading
 import time
 
 # Run from any other branch, it's a trial: it tests and says what it found under another name, and decides nothing.
-TRIAL = not re.match(r"refs/heads/(pilot-5$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
+TRIAL = not re.match(r"refs/heads/((pilot|tool)-5$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
 MAC, OTHERS, WHOLE = "rust-v2 on macOS" + (" (trial)" if TRIAL else ""), "rust-v2 on Linux and Windows", "rust-v2"
 # A required check that was skipped lets a pull request land too.
 PASS = ("SUCCESS", "SKIPPED")
