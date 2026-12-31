@@ -18,5 +18,5 @@ jobs:
             gh api "repos/$R/pulls" -f base="$1" -f head="$2" -f title="$2" -f body="Trial." --jq .number || true
             gh api "repos/$R/check-runs" -f name="$3" -f head_sha="$(gh api "repos/$R/commits/$2" --jq .sha)" -f status=completed -f conclusion=success --jq '"\(.id) \(.app.id)"'
           }
-          for m in late silent bad ok; do make pilot-1 "p1-$m" check; done
-          for i in $(seq 1 12); do make pilot-2 "p2-$i" rust-v2; done
+          
+          for i in $(seq 1 12); do make pilot-3 "p3-$i" rust-v2; done
